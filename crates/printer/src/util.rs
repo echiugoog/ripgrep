@@ -458,24 +458,140 @@ impl DecimalFormatter {
     /// Discovered via `u64::MAX.to_string().len()`.
     const MAX_U64_LEN: usize = 20;
 
-    /// Create a new decimal formatter for the given 64-bit unsigned integer.
-    pub(crate) fn new(mut n: u64) -> DecimalFormatter {
-        let mut buf = [0; Self::MAX_U64_LEN];
-        let mut i = buf.len();
-        loop {
-            i -= 1;
+    /// Two-digit ASCII lookup table for pairs 00..=99.
+    const DIGITS2: &'static [u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
 
-            let digit = u8::try_from(n % 10).unwrap();
-            n /= 10;
-            buf[i] = b'0' + digit;
-            if n == 0 {
-                break;
-            }
+    /// Create a new decimal formatter for the given 64-bit unsigned integer.
+    #[inline]
+    pub(crate) fn new(n: u64) -> DecimalFormatter {
+        let mut fmt = DecimalFormatter {
+            buf: [0; Self::MAX_U64_LEN],
+            start: Self::MAX_U64_LEN,
+        };
+        if n <= u64::from(u32::MAX) {
+            fmt.start = Self::format_u32_into(n as u32, &mut fmt.buf);
+        } else {
+            fmt.start = Self::format_u64_into(n, &mut fmt.buf);
         }
-        DecimalFormatter { buf, start: i }
+        fmt
+    }
+
+    #[cfg(feature = "serde")]
+    #[inline]
+    fn u32_len(v: u32) -> usize {
+        if v < 10_000 {
+            if v < 100 {
+                if v < 10 { 1 } else { 2 }
+            } else if v < 1_000 {
+                3
+            } else {
+                4
+            }
+        } else if v < 1_000_000 {
+            if v < 100_000 { 5 } else { 6 }
+        } else if v < 100_000_000 {
+            if v < 10_000_000 { 7 } else { 8 }
+        } else if v < 1_000_000_000 {
+            9
+        } else {
+            10
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[inline]
+    fn write_u32_exact(mut v: u32, out: &mut [u8]) {
+        let mut i = out.len();
+        while v >= 100 {
+            let d = ((v % 100) * 2) as usize;
+            v /= 100;
+            i -= 2;
+            out[i] = Self::DIGITS2[d];
+            out[i + 1] = Self::DIGITS2[d + 1];
+        }
+        if v < 10 {
+            out[i - 1] = b'0' + (v as u8);
+        } else {
+            let d = (v * 2) as usize;
+            out[i - 2] = Self::DIGITS2[d];
+            out[i - 1] = Self::DIGITS2[d + 1];
+        }
+    }
+
+    /// Append `n` as ASCII decimal bytes directly to `dst`.
+    #[cfg(feature = "serde")]
+    #[inline]
+    pub(crate) fn push_to(n: u64, dst: &mut Vec<u8>) {
+        if n <= u64::from(u32::MAX) {
+            let v = n as u32;
+            let len = Self::u32_len(v);
+            let base = dst.len();
+            dst.resize(base + len, 0);
+            Self::write_u32_exact(v, &mut dst[base..base + len]);
+        } else {
+            let fmt = Self::new(n);
+            dst.extend_from_slice(fmt.as_bytes());
+        }
+    }
+
+    #[inline]
+    fn format_u32_into(
+        mut v: u32,
+        buf: &mut [u8; Self::MAX_U64_LEN],
+    ) -> usize {
+        let mut i = buf.len();
+        while v >= 100 {
+            let d = ((v % 100) * 2) as usize;
+            v /= 100;
+            i -= 2;
+            buf[i] = Self::DIGITS2[d];
+            buf[i + 1] = Self::DIGITS2[d + 1];
+        }
+        if v < 10 {
+            i -= 1;
+            buf[i] = b'0' + (v as u8);
+        } else {
+            let d = (v * 2) as usize;
+            i -= 2;
+            buf[i] = Self::DIGITS2[d];
+            buf[i + 1] = Self::DIGITS2[d + 1];
+        }
+        i
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn format_u64_into(
+        mut n: u64,
+        buf: &mut [u8; Self::MAX_U64_LEN],
+    ) -> usize {
+        let mut i = buf.len();
+        while n >= 100 {
+            let d = ((n % 100) * 2) as usize;
+            n /= 100;
+            i -= 2;
+            buf[i] = Self::DIGITS2[d];
+            buf[i + 1] = Self::DIGITS2[d + 1];
+        }
+        if n < 10 {
+            i -= 1;
+            buf[i] = b'0' + (n as u8);
+        } else {
+            let d = (n * 2) as usize;
+            i -= 2;
+            buf[i] = Self::DIGITS2[d];
+            buf[i + 1] = Self::DIGITS2[d + 1];
+        }
+        i
     }
 
     /// Return the decimal formatted as an ASCII byte string.
+    #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf[self.start..]
     }
@@ -652,9 +768,50 @@ mod tests {
         };
         let std = |n: u64| n.to_string();
 
-        let ints = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 100, 123, u64::MAX];
+        let ints = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            20,
+            99,
+            100,
+            123,
+            999,
+            1000,
+            9999,
+            10_000,
+            99_999,
+            100_000,
+            999_999,
+            1_000_000,
+            9_999_999,
+            10_000_000,
+            99_999_999,
+            100_000_000,
+            999_999_999,
+            1_000_000_000,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
         for n in ints {
-            assert_eq!(std(n), fmt(n));
+            let expected = std(n);
+            assert_eq!(expected, fmt(n));
+            #[cfg(feature = "serde")]
+            {
+                let mut v = b"x:".to_vec();
+                DecimalFormatter::push_to(n, &mut v);
+                assert_eq!(format!("x:{expected}").as_bytes(), &v);
+            }
         }
     }
 

@@ -12,8 +12,10 @@ use {
 };
 
 use crate::{
-    counter::CounterWriter, jsont, stats::Stats, util::Replacer,
-    util::find_iter_at_in_context,
+    counter::CounterWriter,
+    jsont,
+    stats::Stats,
+    util::{DecimalFormatter, Replacer, find_iter_at_in_context},
 };
 
 /// The configuration for the JSON printer.
@@ -67,6 +69,8 @@ impl JSONBuilder {
             config: self.config.clone(),
             wtr: CounterWriter::new(wtr),
             matches: vec![],
+            buf: vec![],
+            path_json: vec![],
         }
     }
 
@@ -489,6 +493,8 @@ pub struct JSON<W> {
     config: Config,
     wtr: CounterWriter<W>,
     matches: Vec<Match>,
+    buf: Vec<u8>,
+    path_json: Vec<u8>,
 }
 
 impl<W: io::Write> JSON<W> {
@@ -550,13 +556,68 @@ impl<W: io::Write> JSON<W> {
         &mut self,
         message: &jsont::Message<'_>,
     ) -> io::Result<()> {
+        self.buf.clear();
         if self.config.pretty {
-            json::to_writer_pretty(&mut self.wtr, message)?;
+            json::to_writer_pretty(&mut self.buf, message)?;
         } else {
-            json::to_writer(&mut self.wtr, message)?;
+            json::to_writer(&mut self.buf, message)?;
         }
-        let _ = self.wtr.write(b"\n")?; // This will always be Ok(1) when successful.
+        self.buf.push(b'\n');
+        self.wtr.write_all(&self.buf)
+    }
+
+    /// Cache the compact JSON representation of the current file path once per
+    /// sink so per-match serialization does not re-validate UTF-8 or re-escape
+    /// the path on every matching line.
+    fn cache_compact_path(&mut self, path: Option<&Path>) -> io::Result<()> {
+        self.path_json.clear();
+        json::to_writer(
+            &mut self.path_json,
+            &path.map(jsont::Data::from_path),
+        )?;
         Ok(())
+    }
+
+    /// Write a compact `match` message directly into the reusable scratch
+    /// buffer and emit it in a single write to `self.wtr`.
+    fn write_compact_match(
+        &mut self,
+        lines: &[u8],
+        line_number: Option<u64>,
+        absolute_offset: u64,
+        submatches: &[jsont::SubMatch<'_>],
+    ) -> io::Result<()> {
+        self.buf.clear();
+        self.buf.extend_from_slice(br#"{"type":"match","data":{"path":"#);
+        self.buf.extend_from_slice(&self.path_json);
+        self.buf.extend_from_slice(br#","lines":"#);
+        jsont::write_compact_data(&mut self.buf, lines);
+        self.buf.extend_from_slice(br#","line_number":"#);
+        match line_number {
+            Some(n) => DecimalFormatter::push_to(n, &mut self.buf),
+            None => self.buf.extend_from_slice(b"null"),
+        }
+        self.buf.extend_from_slice(br#","absolute_offset":"#);
+        DecimalFormatter::push_to(absolute_offset, &mut self.buf);
+        self.buf.extend_from_slice(br#","submatches":["#);
+        for (i, sm) in submatches.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(b',');
+            }
+            self.buf.extend_from_slice(br#"{"match":"#);
+            jsont::write_compact_data(&mut self.buf, sm.m);
+            if let Some(r) = sm.replacement {
+                self.buf.extend_from_slice(br#","replacement":"#);
+                jsont::write_compact_data(&mut self.buf, r);
+            }
+            self.buf.extend_from_slice(br#","start":"#);
+            DecimalFormatter::push_to(sm.start as u64, &mut self.buf);
+            self.buf.extend_from_slice(br#","end":"#);
+            DecimalFormatter::push_to(sm.end as u64, &mut self.buf);
+            self.buf.push(b'}');
+        }
+        self.buf.extend_from_slice(b"]}}\n");
+        self.wtr.write_all(&self.buf)
     }
 }
 
@@ -709,14 +770,21 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
         if self.begin_printed {
             return Ok(());
         }
+        if !self.json.config.pretty {
+            self.json.cache_compact_path(self.path)?;
+        }
         let msg = jsont::Message::Begin(jsont::Begin { path: self.path });
         self.json.write_message(&msg)?;
         self.begin_printed = true;
         Ok(())
     }
 
-    /// Write one match message per group of lines connected by a submatch.
-    fn write_match_messages(&mut self, mat: &SinkMatch<'_>) -> io::Result<()> {
+    /// Write one match message per group of lines connected by a submatch,
+    /// returning the number of lines visited.
+    fn write_match_messages(
+        &mut self,
+        mat: &SinkMatch<'_>,
+    ) -> io::Result<u64> {
         let mut submatches = SubMatches::new(
             mat.bytes(),
             &self.json.matches,
@@ -727,7 +795,9 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
         let mut start = 0;
         let mut end = 0;
         let mut line_number = mat.line_number();
+        let mut line_count = 0u64;
         for (line_index, line) in mat.lines().enumerate() {
+            line_count += 1;
             end += line.len();
             while submatch_end < remaining.len()
                 && remaining[submatch_end].start < end
@@ -743,20 +813,29 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
                 m.start -= start;
                 m.end -= start;
             }
-            let msg = jsont::Message::Match(jsont::Match {
-                path: self.path,
-                lines: &mat.bytes()[start..end],
-                line_number,
-                absolute_offset: mat.absolute_byte_offset() + start as u64,
-                submatches: current,
-            });
-            self.json.write_message(&msg)?;
+            if !self.json.config.pretty {
+                self.json.write_compact_match(
+                    &mat.bytes()[start..end],
+                    line_number,
+                    mat.absolute_byte_offset() + start as u64,
+                    current,
+                )?;
+            } else {
+                let msg = jsont::Message::Match(jsont::Match {
+                    path: self.path,
+                    lines: &mat.bytes()[start..end],
+                    line_number,
+                    absolute_offset: mat.absolute_byte_offset() + start as u64,
+                    submatches: current,
+                });
+                self.json.write_message(&msg)?;
+            }
             remaining = rest;
             submatch_end = 0;
             start = end;
             line_number = mat.line_number().map(|n| n + line_index as u64 + 1);
         }
-        Ok(())
+        Ok(line_count)
     }
 }
 
@@ -778,9 +857,8 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         )?;
         self.replace(searcher, mat.buffer(), mat.bytes_range_in_buffer())?;
         self.stats.add_matches(self.json.matches.len() as u64);
-        self.stats.add_matched_lines(mat.lines().count() as u64);
-
-        self.write_match_messages(mat)?;
+        let matched_lines = self.write_match_messages(mat)?;
+        self.stats.add_matched_lines(matched_lines);
         Ok(true)
     }
 

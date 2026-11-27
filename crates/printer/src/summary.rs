@@ -17,7 +17,7 @@ use crate::{
     counter::CounterWriter,
     hyperlink::{self, HyperlinkConfig},
     stats::Stats,
-    util::{PrinterPath, find_iter_at_in_context},
+    util::{DecimalFormatter, PrinterPath, find_iter_at_in_context},
 };
 
 /// The configuration for the summary printer.
@@ -766,7 +766,8 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
             SummaryKind::Count => {
                 if show_count {
                     self.write_path_field()?;
-                    self.write(self.match_count.to_string().as_bytes())?;
+                    let n = DecimalFormatter::new(self.match_count);
+                    self.write(n.as_bytes())?;
                     self.write_line_term(searcher)?;
                 }
             }
@@ -777,7 +778,8 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
                         .stats
                         .as_ref()
                         .expect("CountMatches should enable stats tracking");
-                    self.write(stats.matches().to_string().as_bytes())?;
+                    let n = DecimalFormatter::new(stats.matches());
+                    self.write(n.as_bytes())?;
                     self.write_line_term(searcher)?;
                 }
             }
