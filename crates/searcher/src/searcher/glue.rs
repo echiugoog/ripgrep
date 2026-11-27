@@ -60,11 +60,39 @@ where
 
         let already_binary = self.rdr.binary_byte_offset().is_some();
         let old_buf_len = self.rdr.buffer().len();
-        let consumed = self.core.roll(self.rdr.buffer());
-        self.rdr.consume(consumed);
-        let didread = match self.rdr.fill() {
-            Err(err) => return Err(S::Error::error_io(err)),
-            Ok(didread) => didread,
+
+        // When line numbers are enabled and the buffer still has trailing free
+        // space with no partial line, peek the next read before rolling. If
+        // the underlying reader is already at EOF, we avoid a wasted line
+        // count pass over the final chunk.
+        let (consumed, didread) = if !already_binary
+            && self.config.max_context() == 0
+            && self.core.has_uncounted_lines(old_buf_len)
+            && self.rdr.can_peek_eof()
+        {
+            let readlen = match self.rdr.peek_read() {
+                Err(err) => return Err(S::Error::error_io(err)),
+                Ok(n) => n,
+            };
+            if readlen == 0 {
+                self.rdr.consume(old_buf_len);
+                return Ok(false);
+            }
+            let consumed = self.core.roll(self.rdr.buffer());
+            self.rdr.consume(consumed);
+            let didread = match self.rdr.finish_fill_after_peek(readlen) {
+                Err(err) => return Err(S::Error::error_io(err)),
+                Ok(didread) => didread,
+            };
+            (consumed, didread)
+        } else {
+            let consumed = self.core.roll(self.rdr.buffer());
+            self.rdr.consume(consumed);
+            let didread = match self.rdr.fill() {
+                Err(err) => return Err(S::Error::error_io(err)),
+                Ok(didread) => didread,
+            };
+            (consumed, didread)
         };
         if !already_binary {
             if let Some(offset) = self.rdr.binary_byte_offset() {
@@ -1637,5 +1665,63 @@ and exhibited clearly, with a label attached.\
             )
             .unwrap();
         assert!(matched);
+    }
+
+    #[test]
+    fn peek_eof_dribbled_chunks_and_binary() {
+        use std::io;
+
+        struct MultiChunk<'a> {
+            chunks: &'a [&'a [u8]],
+            idx: usize,
+            pos: usize,
+        }
+        impl<'a> io::Read for MultiChunk<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let rem = &self.chunks[self.idx][self.pos..];
+                let n = std::cmp::min(buf.len(), rem.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                if self.pos >= self.chunks[self.idx].len() {
+                    self.idx += 1;
+                    self.pos = 0;
+                }
+                Ok(n)
+            }
+        }
+
+        // 1. Multi-chunk with no match on chunk 1, match on chunk 3 (line 4).
+        let chunks: &[&[u8]] = &[b"aaa\nbbb\n", b"ccc\n", b"NEEDLE\nzzz\n"];
+        let mut sink = KitchenSink::new();
+        let mut searcher = SearcherBuilder::new().line_number(true).build();
+        searcher
+            .search_reader(
+                &RegexMatcher::new("NEEDLE"),
+                MultiChunk { chunks, idx: 0, pos: 0 },
+                &mut sink,
+            )
+            .unwrap();
+        let got = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
+        assert_eq!(got, "4:12:NEEDLE\n\nbyte count:23\n");
+
+        // 2. Multi-chunk with binary NUL in chunk 2 after peek.
+        let bin_chunks: &[&[u8]] = &[b"aaa\nbbb\n", b"xx\x00NEEDLE\n"];
+        let mut sink2 = KitchenSink::new();
+        let mut searcher2 = SearcherBuilder::new()
+            .line_number(true)
+            .binary_detection(BinaryDetection::quit(0))
+            .build();
+        searcher2
+            .search_reader(
+                &RegexMatcher::new("NEEDLE"),
+                MultiChunk { chunks: bin_chunks, idx: 0, pos: 0 },
+                &mut sink2,
+            )
+            .unwrap();
+        let got2 = String::from_utf8(sink2.as_bytes().to_vec()).unwrap();
+        assert_eq!(got2, "\nbyte count:8\nbinary offset:10\n");
     }
 }

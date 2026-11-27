@@ -257,6 +257,28 @@ impl<'b, R: io::Read> LineBufferReader<'b, R> {
         self.line_buffer.fill(&mut self.rdr)
     }
 
+    /// Returns true if the line buffer has free trailing space and no partial
+    /// unsearched line, allowing a peek read before rolling the current buffer.
+    pub(crate) fn can_peek_eof(&self) -> bool {
+        self.line_buffer.can_peek_eof()
+    }
+
+    /// Attempt to read more data into the trailing free space without rolling
+    /// or overwriting the current buffer. Returns the number of bytes read
+    /// (`0` indicates EOF).
+    pub(crate) fn peek_read(&mut self) -> Result<usize, io::Error> {
+        self.line_buffer.peek_read(&mut self.rdr)
+    }
+
+    /// Finish filling the buffer after `peek_read` returned a non-zero
+    /// `readlen` and the caller has already rolled/consumed the previous buffer.
+    pub(crate) fn finish_fill_after_peek(
+        &mut self,
+        readlen: usize,
+    ) -> Result<bool, io::Error> {
+        self.line_buffer.finish_fill_after_peek(&mut self.rdr, readlen)
+    }
+
     /// Return the contents of this buffer.
     pub(crate) fn buffer(&self) -> &[u8] {
         self.line_buffer.buffer()
@@ -403,7 +425,41 @@ impl LineBuffer {
     /// This forwards any errors returned by `rdr`, and will also return an
     /// error if the buffer must be expanded past its allocation limit, as
     /// governed by the buffer allocation strategy.
-    fn fill<R: io::Read>(&mut self, mut rdr: R) -> Result<bool, io::Error> {
+    fn can_peek_eof(&self) -> bool {
+        self.pos == 0
+            && self.last_lineterm == self.end
+            && self.end < self.buf.len()
+            && !(self.config.binary.is_quit()
+                && self.binary_byte_offset.is_some())
+    }
+
+    fn peek_read<R: io::Read>(
+        &mut self,
+        mut rdr: R,
+    ) -> Result<usize, io::Error> {
+        debug_assert!(self.can_peek_eof());
+        rdr.read(self.free_buffer().as_bytes_mut())
+    }
+
+    fn finish_fill_after_peek<R: io::Read>(
+        &mut self,
+        rdr: R,
+        readlen: usize,
+    ) -> Result<bool, io::Error> {
+        debug_assert!(readlen > 0);
+        debug_assert_eq!(self.pos, self.end);
+        let oldend = self.end;
+        self.buf.copy_within(oldend..oldend + readlen, 0);
+        self.pos = 0;
+        self.last_lineterm = 0;
+        self.end = 0;
+        if let Some(res) = self.process_new_bytes(0, readlen) {
+            return Ok(res);
+        }
+        self.fill_loop(rdr)
+    }
+
+    fn fill<R: io::Read>(&mut self, rdr: R) -> Result<bool, io::Error> {
         // If the binary detection heuristic tells us to quit once binary data
         // has been observed, then we no longer read new data and reach EOF
         // once the current buffer has been consumed.
@@ -413,6 +469,13 @@ impl LineBuffer {
 
         self.roll();
         assert_eq!(self.pos, 0);
+        self.fill_loop(rdr)
+    }
+
+    fn fill_loop<R: io::Read>(
+        &mut self,
+        mut rdr: R,
+    ) -> Result<bool, io::Error> {
         loop {
             self.ensure_capacity()?;
             let readlen = rdr.read(self.free_buffer().as_bytes_mut())?;
@@ -423,52 +486,62 @@ impl LineBuffer {
                 return Ok(!self.buffer().is_empty());
             }
 
-            // Get a mutable view into the bytes we've just read. These are
-            // the bytes that we do binary detection on, and also the bytes we
-            // search to find the last line terminator. We need a mutable slice
-            // in the case of binary conversion.
             let oldend = self.end;
-            self.end += readlen;
-            let newbytes = &mut self.buf[oldend..self.end];
-
-            // Binary detection.
-            match self.config.binary {
-                BinaryDetection::None => {} // nothing to do
-                BinaryDetection::Quit(byte) => {
-                    if let Some(i) = newbytes.find_byte(byte) {
-                        self.end = oldend + i;
-                        self.last_lineterm = self.end;
-                        self.binary_byte_offset =
-                            Some(self.absolute_byte_offset + self.end as u64);
-                        // If the first byte in our buffer is a binary byte,
-                        // then our buffer is empty and we should report as
-                        // such to the caller.
-                        return Ok(self.pos < self.end);
-                    }
-                }
-                BinaryDetection::Convert(byte) => {
-                    if let Some(i) =
-                        replace_bytes(newbytes, byte, self.config.lineterm)
-                    {
-                        // Record only the first binary offset.
-                        if self.binary_byte_offset.is_none() {
-                            self.binary_byte_offset = Some(
-                                self.absolute_byte_offset
-                                    + (oldend + i) as u64,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Update our `last_lineterm` positions if we read one.
-            if let Some(i) = newbytes.rfind_byte(self.config.lineterm) {
-                self.last_lineterm = oldend + i + 1;
-                return Ok(true);
+            if let Some(res) = self.process_new_bytes(oldend, readlen) {
+                return Ok(res);
             }
             // At this point, if we couldn't find a line terminator, then we
             // don't have a complete line. Therefore, we try to read more!
         }
+    }
+
+    fn process_new_bytes(
+        &mut self,
+        oldend: usize,
+        readlen: usize,
+    ) -> Option<bool> {
+        // Get a mutable view into the bytes we've just read. These are
+        // the bytes that we do binary detection on, and also the bytes we
+        // search to find the last line terminator. We need a mutable slice
+        // in the case of binary conversion.
+        self.end += readlen;
+        let newbytes = &mut self.buf[oldend..self.end];
+
+        // Binary detection.
+        match self.config.binary {
+            BinaryDetection::None => {} // nothing to do
+            BinaryDetection::Quit(byte) => {
+                if let Some(i) = newbytes.find_byte(byte) {
+                    self.end = oldend + i;
+                    self.last_lineterm = self.end;
+                    self.binary_byte_offset =
+                        Some(self.absolute_byte_offset + self.end as u64);
+                    // If the first byte in our buffer is a binary byte,
+                    // then our buffer is empty and we should report as
+                    // such to the caller.
+                    return Some(self.pos < self.end);
+                }
+            }
+            BinaryDetection::Convert(byte) => {
+                if let Some(i) =
+                    replace_bytes(newbytes, byte, self.config.lineterm)
+                {
+                    // Record only the first binary offset.
+                    if self.binary_byte_offset.is_none() {
+                        self.binary_byte_offset = Some(
+                            self.absolute_byte_offset + (oldend + i) as u64,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Update our `last_lineterm` positions if we read one.
+        if let Some(i) = newbytes.rfind_byte(self.config.lineterm) {
+            self.last_lineterm = oldend + i + 1;
+            return Some(true);
+        }
+        None
     }
 
     /// Roll the unconsumed parts of the buffer to the front.

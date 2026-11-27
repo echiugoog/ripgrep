@@ -168,6 +168,10 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         }
     }
 
+    pub(crate) fn has_uncounted_lines(&self, buf_len: usize) -> bool {
+        self.line_number.is_some() && self.last_line_counted < buf_len
+    }
+
     pub(crate) fn roll(&mut self, buf: &[u8]) -> usize {
         let consumed = if self.config.max_context() == 0 {
             buf.len()
