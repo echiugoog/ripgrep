@@ -738,7 +738,8 @@ impl Searcher {
             .run()
         } else {
             log::trace!("{:?}: searching using generic reader", path);
-            self.search_reader(matcher, file, write_to)
+            let mut file_ref = file;
+            self.search_reader_impl(matcher, &mut file_ref, write_to, true)
         }
     }
 
@@ -764,7 +765,7 @@ impl Searcher {
         R: io::Read,
         S: Sink,
     {
-        self.search_reader_impl(matcher, &mut read_from, write_to)
+        self.search_reader_impl(matcher, &mut read_from, write_to, false)
     }
 
     /// The non-generic core of `search_reader`. The source reader is erased to
@@ -777,6 +778,7 @@ impl Searcher {
         matcher: M,
         read_from: &mut dyn io::Read,
         write_to: S,
+        fast_bom: bool,
     ) -> Result<(), S::Error>
     where
         M: Matcher,
@@ -792,12 +794,15 @@ impl Searcher {
                 max_bytes
             );
         }
-        let decoder = self
-            .decode_builder
-            .build_with_buffer(read_from.take(max_bytes), &mut *decode_buffer)
-            .map_err(S::Error::error_io)?;
 
         if self.multi_line_with_matcher(&matcher) {
+            let decoder = self
+                .decode_builder
+                .build_with_buffer(
+                    read_from.take(max_bytes),
+                    &mut *decode_buffer,
+                )
+                .map_err(S::Error::error_io)?;
             log::trace!(
                 "generic reader: reading everything to heap for multiline"
             );
@@ -810,7 +815,28 @@ impl Searcher {
                 write_to,
             )
             .run()
+        } else if fast_bom && self.config.encoding.is_none() {
+            let mut line_buffer = self.line_buffer.borrow_mut();
+            let fast_rdr = if self.config.bom_sniffing {
+                FastBomReader::Sniff {
+                    rdr: Some(read_from.take(max_bytes)),
+                    decode_builder: &self.decode_builder,
+                    decode_buffer: Some(&mut *decode_buffer),
+                }
+            } else {
+                FastBomReader::Direct(read_from.take(max_bytes))
+            };
+            let rdr = LineBufferReader::new(fast_rdr, &mut *line_buffer);
+            log::trace!("generic reader: searching via fast BOM roll buffer");
+            ReadByLine::new(self, matcher, rdr, write_to).run()
         } else {
+            let decoder = self
+                .decode_builder
+                .build_with_buffer(
+                    read_from.take(max_bytes),
+                    &mut *decode_buffer,
+                )
+                .map_err(S::Error::error_io)?;
             let mut line_buffer = self.line_buffer.borrow_mut();
             let rdr = LineBufferReader::new(decoder, &mut *line_buffer);
             log::trace!("generic reader: searching via roll buffer strategy");
@@ -1095,6 +1121,105 @@ impl Searcher {
     }
 }
 
+/// A reader that sniffs UTF-8/UTF-16 BOMs in-place on the first buffer read,
+/// avoiding `encoding_rs_io::BomPeeker`'s extra 3-byte `read()` syscall on the
+/// common non-BOM path while falling back to `DecodeReaderBytes` on UTF-16.
+enum FastBomReader<'a, 'b> {
+    Direct(io::Take<&'a mut dyn io::Read>),
+    Sniff {
+        rdr: Option<io::Take<&'a mut dyn io::Read>>,
+        decode_builder: &'b DecodeReaderBytesBuilder,
+        decode_buffer: Option<&'b mut Vec<u8>>,
+    },
+    Decoding(
+        encoding_rs_io::DecodeReaderBytes<
+            io::Chain<io::Cursor<Vec<u8>>, io::Take<&'a mut dyn io::Read>>,
+            &'b mut Vec<u8>,
+        >,
+    ),
+}
+
+impl<'a, 'b> FastBomReader<'a, 'b> {
+    fn switch_to_decoding(&mut self, prefix: Vec<u8>) -> io::Result<()> {
+        let FastBomReader::Sniff { rdr, decode_builder, decode_buffer } = self
+        else {
+            unreachable!();
+        };
+        let inner = rdr.take().unwrap();
+        let dbuf = decode_buffer.take().unwrap();
+        let dec = decode_builder
+            .build_with_buffer(io::Cursor::new(prefix).chain(inner), dbuf)?;
+        *self = FastBomReader::Decoding(dec);
+        Ok(())
+    }
+
+    fn switch_to_direct(&mut self) {
+        let FastBomReader::Sniff { rdr, .. } = self else {
+            unreachable!();
+        };
+        let inner = rdr.take().unwrap();
+        *self = FastBomReader::Direct(inner);
+    }
+}
+
+impl<'a, 'b> io::Read for FastBomReader<'a, 'b> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            FastBomReader::Direct(rdr) => rdr.read(buf),
+            FastBomReader::Decoding(dec) => dec.read(buf),
+            FastBomReader::Sniff { rdr, .. } => {
+                if buf.len() < 3 {
+                    self.switch_to_decoding(Vec::new())?;
+                    return self.read(buf);
+                }
+                let inner_ref = rdr.as_mut().unwrap();
+                let mut n = inner_ref.read(buf)?;
+                if n == 0 {
+                    self.switch_to_direct();
+                    return Ok(0);
+                }
+                // Fast path: most text files do not start with a BOM byte.
+                if !matches!(buf[0], 0xEF | 0xFF | 0xFE) {
+                    self.switch_to_direct();
+                    return Ok(n);
+                }
+                let need = if buf[0] == 0xEF { 3 } else { 2 };
+                while n < need {
+                    if n >= 2 && buf[0] == 0xEF && buf[1] != 0xBB {
+                        break;
+                    }
+                    match inner_ref.read(&mut buf[n..]) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if n >= 3 && buf[..3] == [0xEF, 0xBB, 0xBF] {
+                    self.switch_to_direct();
+                    let rem = n - 3;
+                    if rem > 0 {
+                        buf.copy_within(3..n, 0);
+                        return Ok(rem);
+                    }
+                    return self.read(buf);
+                }
+                if n >= 2
+                    && (&buf[..2] == b"\xFF\xFE" || &buf[..2] == b"\xFE\xFF")
+                {
+                    let prefix = buf[..n].to_vec();
+                    self.switch_to_decoding(prefix)?;
+                    return self.read(buf);
+                }
+                self.switch_to_direct();
+                Ok(n)
+            }
+        }
+    }
+}
+
 /// Returns true if and only if the given slice begins with a UTF-8 or UTF-16
 /// BOM.
 ///
@@ -1151,5 +1276,61 @@ mod tests {
 
         let sink_output = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
         assert_eq!(sink_output, "1:0:foo\nbyte count:3\n");
+    }
+
+    #[test]
+    fn fast_bom_reader_cases() {
+        use std::io::Read;
+
+        struct OneByteReader<'a>(&'a [u8]);
+        impl<'a> io::Read for OneByteReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"hello\n", b"hello\n"),
+            (b"\xEF\xBB\xBFfoo\n", b"foo\n"),
+            (b"\xEF\xBB\xBF", b""),
+            (b"\xEF\xBB", b"\xEF\xBB"),
+            (b"\xEF\x00abc", b"\xEF\x00abc"),
+            (b"\xFF\xFEf\x00o\x00o\x00\n\x00", b"foo\n"),
+            (b"\xFE\xFF\x00f\x00o\x00o\x00\n", b"foo\n"),
+            (b"\xFF\x00abc", b"\xFF\x00abc"),
+        ];
+        let mut db_builder = DecodeReaderBytesBuilder::new();
+        db_builder.utf8_passthru(true).strip_bom(true).bom_override(true);
+        for &(input, expected) in cases {
+            // Single-shot read
+            let mut cursor = io::Cursor::new(input);
+            let mut dbuf = vec![0; 8192];
+            let mut rdr = FastBomReader::Sniff {
+                rdr: Some((&mut cursor as &mut dyn io::Read).take(u64::MAX)),
+                decode_builder: &db_builder,
+                decode_buffer: Some(&mut dbuf),
+            };
+            let mut out = Vec::new();
+            rdr.read_to_end(&mut out).unwrap();
+            assert_eq!(out, expected, "single-shot failed for {:?}", input);
+
+            // 1-byte dribbled read
+            let mut drib = OneByteReader(input);
+            let mut dbuf2 = vec![0; 8192];
+            let mut rdr2 = FastBomReader::Sniff {
+                rdr: Some((&mut drib as &mut dyn io::Read).take(u64::MAX)),
+                decode_builder: &db_builder,
+                decode_buffer: Some(&mut dbuf2),
+            };
+            let mut out2 = Vec::new();
+            rdr2.read_to_end(&mut out2).unwrap();
+            assert_eq!(out2, expected, "dribbled failed for {:?}", input);
+        }
     }
 }
