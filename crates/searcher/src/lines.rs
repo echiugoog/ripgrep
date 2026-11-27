@@ -126,8 +126,68 @@ impl LineStep {
 }
 
 /// Count the number of occurrences of `line_term` in `bytes`.
+#[inline(always)]
 pub(crate) fn count(bytes: &[u8], line_term: u8) -> u64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if bytes.len() >= 512 {
+        return count_large(bytes, line_term);
+    }
     memchr::memchr_iter(line_term, bytes).count() as u64
+}
+
+/// Dispatch large slices to a chunked SIMD-friendly byte counter.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(never)]
+fn count_large(bytes: &[u8], line_term: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime CPU feature check guarantees AVX2 support.
+            return unsafe { count_avx2(bytes, line_term) };
+        }
+        memchr::memchr_iter(line_term, bytes).count() as u64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        count_chunked::<64>(bytes, line_term)
+    }
+}
+
+/// Count `line_term` bytes using `CHUNK` independent `u8` lane accumulators
+/// drained every 255 chunks so lanes never overflow.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn count_chunked<const CHUNK: usize>(mut bytes: &[u8], line_term: u8) -> u64 {
+    // Max sum per block is 255 * CHUNK <= 32,640 <= u16::MAX (for CHUNK <= 128).
+    let block_len = 255 * CHUNK;
+    let mut total = 0u64;
+    while bytes.len() >= CHUNK {
+        let take = (bytes.len().min(block_len) / CHUNK) * CHUNK;
+        let (block, rest) = bytes.split_at(take);
+        let mut acc = [0u8; CHUNK];
+        for chunk in block.chunks_exact(CHUNK) {
+            for i in 0..CHUNK {
+                acc[i] = acc[i].wrapping_add(u8::from(chunk[i] == line_term));
+            }
+        }
+        let mut sum = 0u16;
+        for &v in &acc {
+            sum += u16::from(v);
+        }
+        total += u64::from(sum);
+        bytes = rest;
+    }
+    if !bytes.is_empty() {
+        total += memchr::memchr_iter(line_term, bytes).count() as u64;
+    }
+    total
+}
+
+/// AVX2-specialized entry point for [`count_chunked`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_avx2(bytes: &[u8], line_term: u8) -> u64 {
+    count_chunked::<128>(bytes, line_term)
 }
 
 /// Given a line that possibly ends with a terminator, return that line without
@@ -534,5 +594,23 @@ and exhibited clearly, with a label attached.\
         assert_eq!(lines[1].start, prev(t, lines[5].end, 4));
         assert_eq!(lines[0].start, prev(t, lines[5].end, 5));
         assert_eq!(lines[0].start, prev(t, lines[5].end, 6));
+    }
+
+    #[test]
+    fn count_overflow_and_boundaries() {
+        let all_nl = vec![b'\n'; 100_000];
+        assert_eq!(100_000, count(&all_nl, b'\n'));
+        assert_eq!(0, count(&all_nl, b'a'));
+        for off in [0, 1, 7, 15, 31, 63] {
+            let mut buf = vec![b'x'; off];
+            buf.extend_from_slice(&all_nl);
+            assert_eq!(100_000, count(&buf, b'\n'));
+        }
+        for len in [
+            0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 16_319, 16_320,
+            16_321, 32_639, 32_640, 32_641, 65_279, 65_280, 65_281,
+        ] {
+            assert_eq!(len as u64, count(&all_nl[..len], b'\n'));
+        }
     }
 }
