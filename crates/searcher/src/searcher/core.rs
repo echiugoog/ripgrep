@@ -26,7 +26,7 @@ pub(crate) struct Core<'s, M: 's, S> {
     binary: bool,
     pos: usize,
     absolute_byte_offset: u64,
-    binary_byte_offset: Option<usize>,
+    binary_byte_offset: Option<u64>,
     line_number: Option<u64>,
     last_line_counted: usize,
     last_line_visited: usize,
@@ -88,8 +88,36 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         self.count += 1;
     }
 
+    pub(crate) fn absolute_byte_offset(&self) -> u64 {
+        self.absolute_byte_offset
+    }
+
     pub(crate) fn binary_byte_offset(&self) -> Option<u64> {
-        self.binary_byte_offset.map(|offset| offset as u64)
+        self.binary_byte_offset
+    }
+
+    pub(crate) fn can_window_slice(&self) -> bool {
+        self.line_number.is_some()
+            && self.config.max_context() == 0
+            && !self.config.invert_match
+            && !self.config.stop_on_nonmatch
+            && !self.has_exceeded_match_limit()
+            && self.is_line_by_line_fast()
+    }
+
+    pub(crate) fn find_first_line(
+        &mut self,
+        buf: &[u8],
+    ) -> Result<Option<Range>, S::Error> {
+        self.find_by_line_fast(buf)
+    }
+
+    pub(crate) fn advance_slice_window(&mut self, buf: &[u8], upto: usize) {
+        self.count_lines(buf, upto);
+        self.absolute_byte_offset += upto as u64;
+        self.last_line_counted = 0;
+        self.last_line_visited = 0;
+        self.set_pos(0);
     }
 
     pub(crate) fn matcher(&self) -> &M {
@@ -212,9 +240,10 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             _ => return Ok(false),
         };
         if let Some(i) = buf[*range].find_byte(binary_byte) {
-            let offset = range.start() + i;
+            let offset =
+                self.absolute_byte_offset + (range.start() + i) as u64;
             self.binary_byte_offset = Some(offset);
-            if !self.binary_data(offset as u64)? {
+            if !self.binary_data(offset)? {
                 return Ok(true);
             }
             Ok(self.config.binary.quit_byte().is_some())

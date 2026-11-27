@@ -1,3 +1,4 @@
+use bstr::ByteSlice;
 use grep_matcher::Matcher;
 
 use crate::{
@@ -95,6 +96,7 @@ where
 
 #[derive(Debug)]
 pub(crate) struct SliceByLine<'s, M, S> {
+    config: &'s Config,
     core: Core<'s, M, S>,
     slice: &'s [u8],
 }
@@ -109,20 +111,29 @@ impl<'s, M: Matcher, S: Sink> SliceByLine<'s, M, S> {
         debug_assert!(!searcher.multi_line_with_matcher(&matcher));
 
         SliceByLine {
+            config: &searcher.config,
             core: Core::new(searcher, matcher, write_to, true),
             slice,
         }
     }
 
     pub(crate) fn run(mut self) -> Result<(), S::Error> {
+        const SLICE_WINDOW: usize = 32 * 1024;
         if self.core.begin()? {
             let binary_upto =
                 std::cmp::min(self.slice.len(), DEFAULT_BUFFER_CAPACITY);
             let binary_range = Range::new(0, binary_upto);
             if !self.core.detect_binary(self.slice, &binary_range)? {
-                while !self.slice[self.core.pos()..].is_empty()
-                    && self.core.match_by_line(self.slice)?
-                {}
+                if self.slice.len() > SLICE_WINDOW
+                    && self.core.can_window_slice()
+                {
+                    self.run_windowed(SLICE_WINDOW)?;
+                } else {
+                    while !self.slice[self.core.pos()..].is_empty()
+                        && self.core.match_by_line(self.slice)?
+                    {
+                    }
+                }
             }
         }
         let byte_count = self.byte_count();
@@ -130,10 +141,47 @@ impl<'s, M: Matcher, S: Sink> SliceByLine<'s, M, S> {
         self.core.finish(byte_count, binary_byte_offset)
     }
 
+    #[inline(never)]
+    fn run_windowed(&mut self, slice_window: usize) -> Result<(), S::Error> {
+        // Window large mmap slices into 32 KiB L1D- and L1-dTLB-resident
+        // line-aligned chunks once a match is confirmed so `lines::count`
+        // scans warm L1D lines instead of re-reading evicted cache lines after
+        // long no-match gaps.
+        let Some(first) = self.core.find_first_line(self.slice)? else {
+            self.core.set_pos(self.slice.len());
+            return Ok(());
+        };
+        let mut offset = first.start();
+        if offset > 0 {
+            self.core.advance_slice_window(self.slice, offset);
+        }
+        let lineterm = self.config.line_term.as_byte();
+        while offset < self.slice.len() {
+            let win_end = if self.slice.len() - offset > slice_window {
+                match self.slice[offset + slice_window..].find_byte(lineterm) {
+                    Some(i) => offset + slice_window + i + 1,
+                    None => self.slice.len(),
+                }
+            } else {
+                self.slice.len()
+            };
+            let chunk = &self.slice[offset..win_end];
+            if !self.core.match_by_line(chunk)? {
+                break;
+            }
+            offset = win_end;
+            if offset < self.slice.len() {
+                self.core.advance_slice_window(chunk, chunk.len());
+            }
+        }
+        Ok(())
+    }
+
     fn byte_count(&mut self) -> u64 {
+        let pos = self.core.absolute_byte_offset() + self.core.pos() as u64;
         match self.core.binary_byte_offset() {
-            Some(offset) if offset < self.core.pos() as u64 => offset,
-            _ => self.core.pos() as u64,
+            Some(offset) if offset < pos => offset,
+            _ => pos,
         }
     }
 }
