@@ -679,29 +679,27 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
         Ok(())
     }
 
-    /// If the configuration specifies a replacement, then this executes the
-    /// replacement, lazily allocating memory if necessary.
-    ///
-    /// To access the result of a replacement, use `replacer.replacement()`.
-    fn replace(
+    /// Executes replacement (when configured) and records match locations in a
+    /// single pass.
+    fn record_matches_and_replace(
         &mut self,
         searcher: &Searcher,
         bytes: &[u8],
         range: std::ops::Range<usize>,
     ) -> io::Result<()> {
         self.replacer.clear();
-        if self.json.config.replacement.is_some() {
-            let replacement =
-                (*self.json.config.replacement).as_ref().map(|r| &*r).unwrap();
-            self.replacer.replace_all(
+        if let Some(ref replacement) = *self.json.config.replacement {
+            self.replacer.replace_all_and_record(
                 searcher,
                 &self.matcher,
                 bytes,
                 range,
                 replacement,
+                &mut self.json.matches,
             )?;
+            return Ok(());
         }
-        Ok(())
+        self.record_matches(searcher, bytes, range)
     }
 
     /// Write the "begin" message.
@@ -771,12 +769,11 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         self.match_count += 1;
         self.write_begin_message()?;
 
-        self.record_matches(
+        self.record_matches_and_replace(
             searcher,
             mat.buffer(),
             mat.bytes_range_in_buffer(),
         )?;
-        self.replace(searcher, mat.buffer(), mat.bytes_range_in_buffer())?;
         self.stats.add_matches(self.json.matches.len() as u64);
         self.stats.add_matched_lines(mat.lines().count() as u64);
 
@@ -793,8 +790,11 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         self.json.matches.clear();
 
         let submatches = if searcher.invert_match() {
-            self.record_matches(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
-            self.replace(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
+            self.record_matches_and_replace(
+                searcher,
+                ctx.bytes(),
+                0..ctx.bytes().len(),
+            )?;
             SubMatches::new(
                 ctx.bytes(),
                 &self.json.matches,

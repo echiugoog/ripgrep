@@ -10,18 +10,177 @@ use {
 
 use crate::{MAX_LOOK_AHEAD, hyperlink::HyperlinkPath};
 
+/// A pre-parsed replacement template split into literal runs and resolved
+/// capture group indices.
+#[derive(Debug)]
+struct CompiledReplacement {
+    source: Vec<u8>,
+    parts: Vec<ReplacementPart>,
+    max_capture: Option<usize>,
+}
+
+#[derive(Debug)]
+enum ReplacementPart {
+    Literal(Vec<u8>),
+    Capture(usize),
+}
+
+impl CompiledReplacement {
+    fn compile<M: Matcher>(matcher: &M, replacement: &[u8]) -> Self {
+        let mut parts = vec![];
+        let mut lit = vec![];
+        let mut max_capture: Option<usize> = None;
+        let mut rem = replacement;
+
+        while !rem.is_empty() {
+            match rem.find_byte(b'$') {
+                None => {
+                    lit.extend_from_slice(rem);
+                    break;
+                }
+                Some(i) => {
+                    lit.extend_from_slice(&rem[..i]);
+                    rem = &rem[i..];
+                }
+            }
+            if rem.get(1) == Some(&b'$') {
+                lit.push(b'$');
+                rem = &rem[2..];
+                continue;
+            }
+            match parse_cap_ref(rem) {
+                None => {
+                    lit.push(b'$');
+                    rem = &rem[1..];
+                }
+                Some((cap_ref, end)) => {
+                    rem = &rem[end..];
+                    let cap_idx = match cap_ref {
+                        ParsedCapRef::Number(i) => Some(i),
+                        ParsedCapRef::Named(name) => {
+                            matcher.capture_index(name)
+                        }
+                    };
+                    if let Some(idx) = cap_idx {
+                        if !lit.is_empty() {
+                            parts.push(ReplacementPart::Literal(
+                                std::mem::take(&mut lit),
+                            ));
+                        }
+                        max_capture =
+                            Some(max_capture.map_or(idx, |m| m.max(idx)));
+                        parts.push(ReplacementPart::Capture(idx));
+                    }
+                }
+            }
+        }
+        if !lit.is_empty() {
+            parts.push(ReplacementPart::Literal(lit));
+        }
+        CompiledReplacement {
+            source: replacement.to_vec(),
+            parts,
+            max_capture,
+        }
+    }
+
+    #[inline]
+    fn needs_captures(&self) -> bool {
+        self.max_capture.is_some_and(|m| m > 0)
+    }
+
+    #[inline]
+    fn apply_match(&self, haystack: &[u8], m: Match, dst: &mut Vec<u8>) {
+        for part in &self.parts {
+            match *part {
+                ReplacementPart::Literal(ref bytes) => {
+                    dst.extend_from_slice(bytes);
+                }
+                ReplacementPart::Capture(0) => {
+                    dst.extend_from_slice(&haystack[m]);
+                }
+                ReplacementPart::Capture(_) => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_captures<C: Captures>(
+        &self,
+        haystack: &[u8],
+        caps: &C,
+        dst: &mut Vec<u8>,
+    ) {
+        for part in &self.parts {
+            match *part {
+                ReplacementPart::Literal(ref bytes) => {
+                    dst.extend_from_slice(bytes);
+                }
+                ReplacementPart::Capture(idx) => {
+                    if let Some(m) = caps.get(idx) {
+                        dst.extend_from_slice(&haystack[m]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum ParsedCapRef<'a> {
+    Number(usize),
+    Named(&'a str),
+}
+
+fn parse_cap_ref(replacement: &[u8]) -> Option<(ParsedCapRef<'_>, usize)> {
+    if replacement.len() <= 1 || replacement[0] != b'$' {
+        return None;
+    }
+    let mut i = 1;
+    let mut brace = false;
+    if replacement[i] == b'{' {
+        brace = true;
+        i += 1;
+    }
+    let mut cap_end = i;
+    while replacement
+        .get(cap_end)
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        cap_end += 1;
+    }
+    if cap_end == i {
+        return None;
+    }
+    let cap = std::str::from_utf8(&replacement[i..cap_end])
+        .expect("valid UTF-8 capture name");
+    if brace {
+        if replacement.get(cap_end) != Some(&b'}') {
+            return None;
+        }
+        cap_end += 1;
+    }
+    let parsed = match cap.parse::<u32>() {
+        Ok(n) => ParsedCapRef::Number(n as usize),
+        Err(_) => ParsedCapRef::Named(cap),
+    };
+    Some((parsed, cap_end))
+}
+
 /// A type for handling replacements while amortizing allocation.
 pub(crate) struct Replacer<M: Matcher> {
     space: Option<Space<M>>,
 }
 
 struct Space<M: Matcher> {
-    /// The place to store capture locations.
-    caps: M::Captures,
+    /// The place to store capture locations (allocated lazily only when the
+    /// replacement references a capture group > 0).
+    caps: Option<M::Captures>,
     /// The place to write a replacement to.
     dst: Vec<u8>,
     /// The place to store match offsets in terms of `dst`.
     matches: Vec<Match>,
+    /// Pre-parsed replacement template.
+    compiled: Option<CompiledReplacement>,
 }
 
 impl<M: Matcher> fmt::Debug for Replacer<M> {
@@ -44,66 +203,132 @@ impl<M: Matcher> Replacer<M> {
     }
 
     /// Executes a replacement on the given haystack string by replacing all
-    /// matches with the given replacement. To access the result of the
-    /// replacement, use the `replacement` method.
+    /// matches with the given replacement, and simultaneously records the
+    /// original match offsets relative to `range.start` into
+    /// `original_matches`.
     ///
-    /// This can fail if the underlying matcher reports an error.
-    pub(crate) fn replace_all<'a>(
-        &'a mut self,
+    /// This performs a single regex pass instead of separate match-recording
+    /// and replacement passes.
+    pub(crate) fn replace_all_and_record(
+        &mut self,
         searcher: &Searcher,
         matcher: &M,
-        mut haystack: &[u8],
+        bytes: &[u8],
         range: std::ops::Range<usize>,
         replacement: &[u8],
+        original_matches: &mut Vec<Match>,
     ) -> io::Result<()> {
-        // See the giant comment in 'find_iter_at_in_context' below for why we
-        // do this dance.
         let is_multi_line = searcher.multi_line_with_matcher(&matcher);
-        // Get the line_terminator that was removed (if any) so we can add it
-        // back.
-        let line_terminator = if is_multi_line {
-            if haystack[range.end..].len() >= MAX_LOOK_AHEAD {
-                haystack = &haystack[..range.end + MAX_LOOK_AHEAD];
-            }
-            &[]
+        let (haystack, line_terminator) = if is_multi_line {
+            let capped = if bytes[range.end..].len() >= MAX_LOOK_AHEAD {
+                &bytes[..range.end + MAX_LOOK_AHEAD]
+            } else {
+                bytes
+            };
+            (capped, b"".as_slice())
         } else {
-            // When searching a single line, we should remove the line
-            // terminator. Otherwise, it's possible for the regex (via
-            // look-around) to observe the line terminator and not match
-            // because of it.
             let mut m = Match::new(0, range.end);
             let line_terminator =
-                trim_line_terminator(searcher, haystack, &mut m);
-            haystack = &haystack[..m.end()];
-            line_terminator
+                trim_line_terminator(searcher, bytes, &mut m);
+            (&bytes[..m.end()], line_terminator)
         };
-        {
-            let &mut Space { ref mut dst, ref mut caps, ref mut matches } =
-                self.allocate(matcher)?;
-            dst.clear();
-            matches.clear();
 
-            replace_with_captures_in_context(
-                matcher,
-                haystack,
-                line_terminator,
-                range.clone(),
-                caps,
-                dst,
-                |caps, dst| {
-                    let start = dst.len();
-                    caps.interpolate(
-                        |name| matcher.capture_index(name),
-                        haystack,
-                        replacement,
-                        dst,
-                    );
-                    let end = dst.len();
-                    matches.push(Match::new(start, end));
-                    true
-                },
-            )
-            .map_err(io::Error::error_message)?;
+        let space = self.allocate();
+        let needs_recompile = space
+            .compiled
+            .as_ref()
+            .is_none_or(|c| c.source.as_slice() != replacement);
+        if needs_recompile {
+            space.compiled =
+                Some(CompiledReplacement::compile(matcher, replacement));
+        }
+        let compiled = space.compiled.as_ref().unwrap();
+        let needs_caps = compiled.needs_captures();
+        if needs_caps && space.caps.is_none() {
+            space.caps = Some(
+                matcher.new_captures().map_err(io::Error::error_message)?,
+            );
+        }
+
+        let run_pass = |hay: &[u8],
+                        dst: &mut Vec<u8>,
+                        rep_matches: &mut Vec<Match>,
+                        orig_matches: &mut Vec<Match>,
+                        caps: &mut Option<M::Captures>|
+         -> io::Result<()> {
+            dst.clear();
+            rep_matches.clear();
+            orig_matches.clear();
+            let mut last_match = range.start;
+            if !needs_caps {
+                matcher
+                    .find_iter_at(hay, range.start, |m| {
+                        if m.start() >= range.end {
+                            return false;
+                        }
+                        orig_matches.push(Match::new(
+                            m.start() - range.start,
+                            m.end() - range.start,
+                        ));
+                        dst.extend_from_slice(&hay[last_match..m.start()]);
+                        last_match = m.end();
+                        let start = dst.len();
+                        compiled.apply_match(hay, m, dst);
+                        let end = dst.len();
+                        rep_matches.push(Match::new(start, end));
+                        true
+                    })
+                    .map_err(io::Error::error_message)?;
+            } else {
+                let caps = caps.as_mut().unwrap();
+                matcher
+                    .captures_iter_at(hay, range.start, caps, |caps| {
+                        let m = caps.get(0).unwrap();
+                        if m.start() >= range.end {
+                            return false;
+                        }
+                        orig_matches.push(Match::new(
+                            m.start() - range.start,
+                            m.end() - range.start,
+                        ));
+                        dst.extend_from_slice(&hay[last_match..m.start()]);
+                        last_match = m.end();
+                        let start = dst.len();
+                        compiled.apply_captures(hay, caps, dst);
+                        let end = dst.len();
+                        rep_matches.push(Match::new(start, end));
+                        true
+                    })
+                    .map_err(io::Error::error_message)?;
+            }
+            let end = if last_match > range.end {
+                hay.len()
+            } else {
+                std::cmp::min(hay.len(), range.end)
+            };
+            dst.extend_from_slice(&hay[last_match..end]);
+            dst.extend_from_slice(line_terminator);
+            Ok(())
+        };
+
+        run_pass(
+            haystack,
+            &mut space.dst,
+            &mut space.matches,
+            original_matches,
+            &mut space.caps,
+        )?;
+        if original_matches.is_empty()
+            && is_multi_line
+            && haystack.len() < bytes.len()
+        {
+            run_pass(
+                bytes,
+                &mut space.dst,
+                &mut space.matches,
+                original_matches,
+                &mut space.caps,
+            )?;
         }
         Ok(())
     }
@@ -138,18 +363,14 @@ impl<M: Matcher> Replacer<M> {
         }
     }
 
-    /// Allocate space for replacements when used with the given matcher and
-    /// return a mutable reference to that space.
-    ///
-    /// This can fail if allocating space for capture locations from the given
-    /// matcher fails.
-    fn allocate(&mut self, matcher: &M) -> io::Result<&mut Space<M>> {
-        if self.space.is_none() {
-            let caps =
-                matcher.new_captures().map_err(io::Error::error_message)?;
-            self.space = Some(Space { caps, dst: vec![], matches: vec![] });
-        }
-        Ok(self.space.as_mut().unwrap())
+    /// Allocate space for replacements and return a mutable reference to it.
+    fn allocate(&mut self) -> &mut Space<M> {
+        self.space.get_or_insert_with(|| Space {
+            caps: None,
+            dst: vec![],
+            matches: vec![],
+            compiled: None,
+        })
     }
 }
 
@@ -601,43 +822,6 @@ pub(crate) fn trim_line_terminator<'b>(
     } else {
         &[]
     }
-}
-
-/// Like `Matcher::replace_with_captures_at`, but accepts an end bound.
-///
-/// See also: `find_iter_at_in_context` for why we need this.
-fn replace_with_captures_in_context<M, F>(
-    matcher: M,
-    bytes: &[u8],
-    line_terminator: &[u8],
-    range: std::ops::Range<usize>,
-    caps: &mut M::Captures,
-    dst: &mut Vec<u8>,
-    mut append: F,
-) -> Result<(), M::Error>
-where
-    M: Matcher,
-    F: FnMut(&M::Captures, &mut Vec<u8>) -> bool,
-{
-    let mut last_match = range.start;
-    matcher.captures_iter_at(bytes, range.start, caps, |caps| {
-        let m = caps.get(0).unwrap();
-        if m.start() >= range.end {
-            return false;
-        }
-        dst.extend(&bytes[last_match..m.start()]);
-        last_match = m.end();
-        append(caps, dst)
-    })?;
-    let end = if last_match > range.end {
-        bytes.len()
-    } else {
-        std::cmp::min(bytes.len(), range.end)
-    };
-    dst.extend(&bytes[last_match..end]);
-    // Add back any line terminator.
-    dst.extend(line_terminator);
-    Ok(())
 }
 
 #[cfg(test)]

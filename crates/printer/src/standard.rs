@@ -743,29 +743,28 @@ impl<'p, 's, M: Matcher, W: WriteColor> StandardSink<'p, 's, M, W> {
         Ok(())
     }
 
-    /// If the configuration specifies a replacement, then this executes the
-    /// replacement, lazily allocating memory if necessary.
-    ///
-    /// To access the result of a replacement, use `replacer.replacement()`.
-    fn replace(
+    /// If the configuration specifies a replacement, executes the replacement
+    /// and records the original match locations in a single pass. Otherwise,
+    /// records match locations if required by the configuration.
+    fn record_matches_and_replace(
         &mut self,
         searcher: &Searcher,
         bytes: &[u8],
         range: std::ops::Range<usize>,
     ) -> io::Result<()> {
         self.replacer.clear();
-        if self.standard.config.replacement.is_some() {
-            let replacement =
-                (*self.standard.config.replacement).as_ref().unwrap();
-            self.replacer.replace_all(
+        if let Some(ref replacement) = *self.standard.config.replacement {
+            self.replacer.replace_all_and_record(
                 searcher,
                 &self.matcher,
                 bytes,
                 range,
                 replacement,
+                &mut self.standard.matches,
             )?;
+            return Ok(());
         }
-        Ok(())
+        self.record_matches(searcher, bytes, range)
     }
 }
 
@@ -779,12 +778,11 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
     ) -> Result<bool, io::Error> {
         self.match_count += 1;
 
-        self.record_matches(
+        self.record_matches_and_replace(
             searcher,
             mat.buffer(),
             mat.bytes_range_in_buffer(),
         )?;
-        self.replace(searcher, mat.buffer(), mat.bytes_range_in_buffer())?;
 
         if let Some(ref mut stats) = self.stats {
             stats.add_matches(self.standard.matches.len() as u64);
@@ -808,8 +806,11 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         self.replacer.clear();
 
         if searcher.invert_match() {
-            self.record_matches(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
-            self.replace(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
+            self.record_matches_and_replace(
+                searcher,
+                ctx.bytes(),
+                0..ctx.bytes().len(),
+            )?;
         }
         if searcher.binary_detection().convert_byte().is_some() {
             if self.binary_byte_offset.is_some() {
