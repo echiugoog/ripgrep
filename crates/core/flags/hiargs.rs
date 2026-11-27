@@ -378,6 +378,15 @@ impl HiArgs {
         builder
     }
 
+    /// Returns true if stdout should be line buffered.
+    pub(crate) fn is_line_buffered(&self) -> bool {
+        match self.buffer {
+            BufferMode::Auto => self.is_terminal_stdout,
+            BufferMode::Line => true,
+            BufferMode::Block => false,
+        }
+    }
+
     /// Return the matcher that should be used for searching using the engine
     /// choice made by the user.
     ///
@@ -852,16 +861,10 @@ impl HiArgs {
     /// flags, or automatically based on whether stdout is connected to a tty.
     pub(crate) fn stdout(&self) -> grep::cli::StandardStream {
         let color = self.color.to_termcolor();
-        match self.buffer {
-            BufferMode::Auto => {
-                if self.is_terminal_stdout {
-                    grep::cli::stdout_buffered_line(color)
-                } else {
-                    grep::cli::stdout_buffered_block(color)
-                }
-            }
-            BufferMode::Line => grep::cli::stdout_buffered_line(color),
-            BufferMode::Block => grep::cli::stdout_buffered_block(color),
+        if self.is_line_buffered() {
+            grep::cli::stdout_buffered_line(color)
+        } else {
+            grep::cli::stdout_buffered_block(color)
         }
     }
 

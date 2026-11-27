@@ -153,6 +153,13 @@ pub struct PathPrinter<W> {
     interpolator: hyperlink::Interpolator,
 }
 
+impl<W> PathPrinter<W> {
+    /// Return a mutable reference to the underlying writer.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.wtr
+    }
+}
+
 impl<W: WriteColor> PathPrinter<W> {
     /// Write the given path to the underlying writer.
     pub fn write(&mut self, path: &Path) -> io::Result<()> {

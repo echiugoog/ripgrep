@@ -281,33 +281,89 @@ fn files(args: &HiArgs) -> anyhow::Result<bool> {
 /// Requesting a sorted output from ripgrep (such as with `--sort path`) will
 /// automatically disable parallelism and hence sorting is not handled here.
 fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        },
-        thread,
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
     };
 
-    let haystack_builder = args.haystack_builder();
-    let mut path_printer = args.path_printer_builder().build(args.stdout());
-    let matched = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<crate::haystack::Haystack>();
+    // Batch paths into a per-worker buffer before flushing to stdout so
+    // workers avoid per-path synchronization and cross-thread channel handoff.
+    const BATCH_FLUSH_THRESHOLD: usize = 16 * 1024;
 
-    // We spawn a single printing thread to make sure we don't tear writes.
-    // We use a channel here under the presumption that it's probably faster
-    // than using a mutex in the worker threads below, but this has never been
-    // seriously litigated.
-    let print_thread = thread::spawn(move || -> std::io::Result<()> {
-        for haystack in rx.iter() {
-            path_printer.write(haystack.path())?;
+    struct BatchPrinter<'a> {
+        bufwtr: &'a termcolor::BufferWriter,
+        printer: grep::printer::PathPrinter<termcolor::Buffer>,
+        write_err: &'a Mutex<Option<std::io::Error>>,
+        flush_threshold: usize,
+    }
+
+    impl<'a> BatchPrinter<'a> {
+        fn write(&mut self, path: &std::path::Path) -> bool {
+            if let Err(err) = self.printer.write(path) {
+                self.printer.get_mut().clear();
+                self.record_err(err);
+                return false;
+            }
+            if self.printer.get_mut().as_slice().len() >= self.flush_threshold
+            {
+                return self.flush();
+            }
+            true
         }
-        Ok(())
-    });
+
+        fn flush(&mut self) -> bool {
+            let buf = self.printer.get_mut();
+            if buf.is_empty() {
+                return true;
+            }
+            let res = self.bufwtr.print(buf);
+            buf.clear();
+            match res {
+                Ok(()) => true,
+                Err(err) => {
+                    self.record_err(err);
+                    false
+                }
+            }
+        }
+
+        fn record_err(&self, err: std::io::Error) {
+            // A broken pipe means graceful termination, so ignore it.
+            // Otherwise, save the first error to bubble up after traversal.
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                let mut slot = self.write_err.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+            }
+        }
+    }
+
+    impl Drop for BatchPrinter<'_> {
+        fn drop(&mut self) {
+            let _ = self.flush();
+        }
+    }
+
+    let haystack_builder = args.haystack_builder();
+    let mut bufwtr = args.buffer_writer();
+    // Never emit a file separator between path batches.
+    bufwtr.separator(None);
+    let path_printer_builder = args.path_printer_builder();
+    let matched = AtomicBool::new(false);
+    let write_err = Mutex::new(None::<std::io::Error>);
+    let flush_threshold =
+        if args.is_line_buffered() { 0 } else { BATCH_FLUSH_THRESHOLD };
+
     args.walk_builder()?.build_parallel().run(|| {
         let haystack_builder = &haystack_builder;
         let matched = &matched;
-        let tx = tx.clone();
+        let mut batch = BatchPrinter {
+            bufwtr: &bufwtr,
+            printer: path_printer_builder.build(bufwtr.buffer()),
+            write_err: &write_err,
+            flush_threshold,
+        };
 
         Box::new(move |result| {
             let haystack = match haystack_builder.build_from_result(result) {
@@ -316,23 +372,17 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
             };
             matched.store(true, Ordering::SeqCst);
             if args.quit_after_match() {
-                WalkState::Quit
+                return WalkState::Quit;
+            }
+            if batch.write(haystack.path()) {
+                WalkState::Continue
             } else {
-                match tx.send(haystack) {
-                    Ok(_) => WalkState::Continue,
-                    Err(_) => WalkState::Quit,
-                }
+                WalkState::Quit
             }
         })
     });
-    drop(tx);
-    if let Err(err) = print_thread.join().unwrap() {
-        // A broken pipe means graceful termination, so fall through.
-        // Otherwise, something bad happened while writing to stdout, so bubble
-        // it up.
-        if err.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(err.into());
-        }
+    if let Some(err) = write_err.into_inner().unwrap() {
+        return Err(err.into());
     }
     Ok(matched.load(Ordering::SeqCst))
 }
